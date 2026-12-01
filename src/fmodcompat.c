@@ -143,3 +143,117 @@ EXPORT FMOD_RESULT FMOD_Studio_EventDescription_HasCue(void *description, FMOD_B
     if (!fn) fn = require("FMOD_Studio_EventDescription_HasCue");
     return fn(description, cue);
 }
+
+// --- Music fade-out --------------------------------------------------------
+//
+// FMOD 2.x ignores the fade-out on some of Celeste's music events (the B-side
+// remixes, the cassette tracks and the credits; these depend on content in
+// sfx.bank). Stopped with FMOD_STUDIO_STOP_ALLOWFADEOUT they stay in the
+// STOPPING state and keep playing at full volume forever, so restarting a
+// B-side chapter layers a new copy of the music on top of the old one.
+// FMOD 1.10 fades them out and stops them. For those events the shim does the
+// fade itself, over the time FMOD 1.10 takes, and then stops them immediately.
+
+#include <pthread.h>
+#include <time.h>
+
+typedef struct {
+    const char *path;   // exact path, or prefix ending in '/'
+    double seconds;     // FMOD 1.10 time from stop to gone
+} FadeRule;
+
+static const FadeRule FADE_RULES[] = {
+    {"event:/music/remix/07_summit", 3.05},
+    {"event:/music/remix/", 1.05},
+    {"event:/music/cassette/", 5.05},
+    {"event:/music/menu/credits", 5.05},
+};
+
+typedef struct {
+    void *inst;
+    double start;
+    double seconds;
+} Fade;
+
+#define MAX_FADES 64
+static Fade fades[MAX_FADES];
+static pthread_mutex_t fades_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static double fade_seconds_for(void *inst) {
+    static FMOD_RESULT (*get_desc)(void *, void **);
+    static FMOD_RESULT (*get_path)(void *, char *, int, int *);
+    if (!get_desc) get_desc = require("FMOD_Studio_EventInstance_GetDescription");
+    if (!get_path) get_path = require("FMOD_Studio_EventDescription_GetPath");
+    void *desc = NULL;
+    char path[256];
+    int len = 0;
+    if (get_desc(inst, &desc) != 0 || get_path(desc, path, sizeof(path), &len) != 0) return 0;
+    for (size_t i = 0; i < sizeof(FADE_RULES) / sizeof(FADE_RULES[0]); i++) {
+        const char *rule = FADE_RULES[i].path;
+        size_t n = strlen(rule);
+        int prefix = rule[n - 1] == '/';
+        if (prefix ? strncmp(path, rule, n) == 0 : strcmp(path, rule) == 0) return FADE_RULES[i].seconds;
+    }
+    return 0;
+}
+
+EXPORT FMOD_RESULT FMOD_Studio_EventInstance_Stop(void *event, int mode) {
+    static FMOD_RESULT (*fn)(void *, int);
+    if (!fn) fn = require("FMOD_Studio_EventInstance_Stop");
+    FMOD_RESULT result = fn(event, mode);
+    if (result != 0 || mode != 0 /* FMOD_STUDIO_STOP_ALLOWFADEOUT */) return result;
+    double seconds = fade_seconds_for(event);
+    if (seconds <= 0) return result;
+    pthread_mutex_lock(&fades_lock);
+    Fade *slot = NULL;
+    int already_fading = 0;
+    for (int i = 0; i < MAX_FADES; i++) {
+        if (fades[i].inst == event) already_fading = 1;
+        if (!slot && !fades[i].inst) slot = &fades[i];
+    }
+    if (slot && !already_fading) {
+        slot->inst = event;
+        slot->start = monotonic_seconds();
+        slot->seconds = seconds;
+    }
+    pthread_mutex_unlock(&fades_lock);
+    return result;
+}
+
+// The game calls this once per frame; advance the fades here.
+EXPORT FMOD_RESULT FMOD_Studio_System_Update(void *system) {
+    static FMOD_RESULT (*update)(void *);
+    static FMOD_RESULT (*get_state)(void *, int *);
+    static FMOD_RESULT (*set_volume)(void *, float);
+    static FMOD_RESULT (*stop)(void *, int);
+    if (!update) update = require("FMOD_Studio_System_Update");
+    if (!get_state) get_state = require("FMOD_Studio_EventInstance_GetPlaybackState");
+    if (!set_volume) set_volume = require("FMOD_Studio_EventInstance_SetVolume");
+    if (!stop) stop = require("FMOD_Studio_EventInstance_Stop");
+
+    pthread_mutex_lock(&fades_lock);
+    double now = monotonic_seconds();
+    for (int i = 0; i < MAX_FADES; i++) {
+        Fade *f = &fades[i];
+        if (!f->inst) continue;
+        int state;
+        if (get_state(f->inst, &state) != 0) { f->inst = NULL; continue; } // already gone
+        double progress = (now - f->start) / f->seconds;
+        if (progress >= 1) {
+            stop(f->inst, 1 /* FMOD_STUDIO_STOP_IMMEDIATE */);
+            f->inst = NULL;
+        } else {
+            // Quadratic: drops quickly like the original fade, then tails off.
+            double v = 1 - progress;
+            set_volume(f->inst, (float)(v * v));
+        }
+    }
+    pthread_mutex_unlock(&fades_lock);
+    return update(system);
+}
